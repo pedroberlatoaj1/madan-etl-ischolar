@@ -41,7 +41,13 @@ const WEBHOOK_SECRET = "troque_por_um_segredo_forte_em_producao";
 const ISCHOLAR_API_BASE_URL = "https://api.ischolar.app";
 const ISCHOLAR_CODIGO_ESCOLA = "madan";
 const PROP_ISCHOLAR_TOKEN = "ISCHOLAR_TOKEN";
-const ISCHOLAR_TAMANHO_LOTE_POST = 45;
+// Envio em blocos pequenos e espacados: desde 30/11 o iScholar (Cloudflare 1015)
+// devolve HTTP 429 para rajadas — com blocos de 45 em paralelo, 1248 de 1871 notas
+// da 2A_T3 foram barradas. O que nao couber nos 4 min e retomado no proximo envio.
+const ISCHOLAR_TAMANHO_LOTE_POST = 10;
+const ISCHOLAR_PAUSA_ENTRE_LOTES_MS = 1500;
+// Quantas vezes reenviar, dentro do mesmo bloco, as notas que tomaram 429.
+const ISCHOLAR_TENTATIVAS_429 = 2;
 const ISCHOLAR_TEMPO_MAX_MS = 4 * 60 * 1000;
 // Tentativas de fetchAll por bloco antes de cair para o envio item a item.
 const ISCHOLAR_TENTATIVAS_BLOCO = 3;
@@ -893,6 +899,7 @@ function executarLancamentosIScholar_(pacote, mapaMatriculas, dryRun, jaEnviados
     pendentes.push({ item: item, id_matricula: idMatricula });
   });
 
+  var pausaEntreLotesMs = ISCHOLAR_PAUSA_ENTRE_LOTES_MS;
   for (var i = 0; i < pendentes.length; i += ISCHOLAR_TAMANHO_LOTE_POST) {
     if ((Date.now() - inicio) > ISCHOLAR_TEMPO_MAX_MS) {
       for (var restante = i; restante < pendentes.length; restante++) {
@@ -906,7 +913,8 @@ function executarLancamentosIScholar_(pacote, mapaMatriculas, dryRun, jaEnviados
       return montarRequestLancamento_(entry.item, entry.id_matricula);
     });
 
-    var responses = enviarBlocoIScholarComRetry_(requests);
+    var responses = enviarBlocoRespeitandoLimite_(requests, inicio);
+    var houveLimite = false;
 
     for (var r = 0; r < responses.length; r++) {
       var resposta = responses[r];
@@ -925,9 +933,25 @@ function executarLancamentosIScholar_(pacote, mapaMatriculas, dryRun, jaEnviados
         resultados.push(resultadoErroEnvio_(entry.item, entry.id_matricula, statusCode, "iScholar recusou a nota: " + erroNegocio, false, texto));
       } else if (sucesso) {
         resultados.push(resultadoEnviado_(entry.item, entry.id_matricula, statusCode, texto));
+      } else if (statusCode === 429) {
+        // Limite de velocidade do iScholar (Cloudflare 1015). A nota NAO chegou ao
+        // iScholar; mensagem curta para o resumo nao virar centenas de linhas.
+        houveLimite = true;
+        resultados.push(resultadoErroEnvio_(entry.item, entry.id_matricula, statusCode,
+          "iScholar limitou a quantidade de envios (HTTP 429). Aguarde 1 minuto e rode 'Aprovar e Enviar' novamente: o envio retoma de onde parou.",
+          true, texto));
       } else {
-        resultados.push(resultadoErroEnvio_(entry.item, entry.id_matricula, statusCode, texto, statusCode === 429 || statusCode >= 500, texto));
+        resultados.push(resultadoErroEnvio_(entry.item, entry.id_matricula, statusCode, texto, statusCode >= 500, texto));
       }
+    }
+
+    // Ritmo entre blocos: o iScholar (Cloudflare) bloqueia rajadas de requisicoes.
+    // Se este bloco ainda tomou 429, desacelera os proximos (ate 10s).
+    if (houveLimite) {
+      pausaEntreLotesMs = Math.min(pausaEntreLotesMs * 2, 10000);
+    }
+    if (i + ISCHOLAR_TAMANHO_LOTE_POST < pendentes.length) {
+      Utilities.sleep(pausaEntreLotesMs);
     }
   }
   return resultados;
@@ -983,6 +1007,64 @@ function enviarBlocoIScholarComRetry_(requests) {
       return { erroRede: (errItem && errItem.message) ? errItem.message : String(errItem) };
     }
   });
+}
+
+/**
+ * Envia um bloco e, se o iScholar responder 429 (limite de velocidade), espera o
+ * tempo pedido (Retry-After / retry_after, padrao 30s) e reenvia so os itens
+ * barrados. Seguro: um 429 do Cloudflare significa que a nota nao chegou ao iScholar.
+ * Nao estoura o teto de tempo — o que sobrar fica para a retomada.
+ */
+function enviarBlocoRespeitandoLimite_(requests, inicio) {
+  var responses = enviarBlocoIScholarComRetry_(requests);
+  for (var tentativa = 1; tentativa <= ISCHOLAR_TENTATIVAS_429; tentativa++) {
+    var barrados = [];
+    var esperaMs = 0;
+    for (var k = 0; k < responses.length; k++) {
+      var resp = responses[k];
+      if (resp && !resp.erroRede && resp.getResponseCode() === 429) {
+        barrados.push(k);
+        esperaMs = Math.max(esperaMs, esperaRetryAfterMs_(resp));
+      }
+    }
+    if (!barrados.length) {
+      break;
+    }
+    if ((Date.now() - inicio) + esperaMs > ISCHOLAR_TEMPO_MAX_MS) {
+      Logger.log("[envio] 429 em " + barrados.length + " item(ns); sem tempo para esperar — ficam para a retomada.");
+      break;
+    }
+    Logger.log("[envio] iScholar limitou " + barrados.length + " item(ns) (429). Aguardando " +
+      Math.round(esperaMs / 1000) + "s (tentativa " + tentativa + "/" + ISCHOLAR_TENTATIVAS_429 + ").");
+    Utilities.sleep(esperaMs);
+    var reenvio = enviarBlocoIScholarComRetry_(barrados.map(function(idx) { return requests[idx]; }));
+    for (var j = 0; j < barrados.length; j++) {
+      responses[barrados[j]] = reenvio[j];
+    }
+  }
+  return responses;
+}
+
+function esperaRetryAfterMs_(resposta) {
+  var segundos = 0;
+  try {
+    var headers = resposta.getHeaders() || {};
+    segundos = Number(headers["Retry-After"] || headers["retry-after"] || 0);
+  } catch (errHeader) {
+    segundos = 0;
+  }
+  if (!(segundos > 0)) {
+    try {
+      var corpo = JSON.parse(resposta.getContentText() || "{}");
+      segundos = Number(corpo.retry_after || 0);
+    } catch (errCorpo) {
+      segundos = 0;
+    }
+  }
+  if (!(segundos > 0)) {
+    segundos = 30;
+  }
+  return Math.min(segundos, 60) * 1000;
 }
 
 function montarRequestLancamento_(item, idMatricula) {
